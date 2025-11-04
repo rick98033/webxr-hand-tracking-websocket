@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebXR Hand Tracking → WebSocket Example</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+        }
+
+        #renderCanvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        #controls {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(0, 0, 0, 0.8);
+            color: white;
+            padding: 20px;
+            border-radius: 8px;
+            min-width: 300px;
+            z-index: 1000;
+        }
+
+        #controls h2 {
+            margin: 0 0 15px 0;
+            font-size: 18px;
+            color: #00ff88;
+        }
+
+        #controls label {
+            display: block;
+            margin: 10px 0 5px 0;
+            font-size: 14px;
+        }
+
+        #controls input[type="text"] {
+            width: 100%;
+            padding: 8px;
+            border: 1px solid #333;
+            border-radius: 4px;
+            background: #1a1a1a;
+            color: white;
+            font-size: 14px;
+            box-sizing: border-box;
+        }
+
+        #controls button {
+            width: 100%;
+            padding: 10px;
+            margin: 10px 0;
+            border: none;
+            border-radius: 4px;
+            background: #007bff;
+            color: white;
+            font-size: 14px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
+        #controls button:hover {
+            background: #0056b3;
+        }
+
+        #controls button:disabled {
+            background: #555;
+            cursor: not-allowed;
+        }
+
+        #enterVRBtn {
+            background: #28a745;
+        }
+
+        #enterVRBtn:hover {
+            background: #1e7e34;
+        }
+
+        #status {
+            margin-top: 15px;
+            padding: 10px;
+            border-radius: 4px;
+            font-size: 12px;
+        }
+
+        #status.ready { background: #1e4d72; color: #87ceeb; }
+        #status.connected { background: #0d5016; color: #90ee90; }
+        #status.error { background: #5d1a1d; color: #ffb3ba; }
+
+        #log {
+            margin-top: 15px;
+            padding: 10px;
+            background: #000;
+            color: #00ff00;
+            font-family: monospace;
+            font-size: 11px;
+            max-height: 200px;
+            overflow-y: auto;
+            border-radius: 4px;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="renderCanvas"></canvas>
+
+    <div id="controls">
+        <h2>Hand Tracking → WebSocket</h2>
+
+        <label>WebSocket URL:</label>
+        <input type="text" id="wsUrl" value="ws://localhost:8000/hand-tracking" />
+
+        <label>Update Rate (ms):</label>
+        <input type="text" id="updateRate" value="50" />
+
+        <button id="connectBtn" onclick="connectWebSocket()">Connect WebSocket</button>
+        <button id="enterVRBtn" onclick="enterVR()" disabled>Enter VR & Start Tracking</button>
+
+        <div id="status" class="ready">Ready to connect</div>
+
+        <div id="log"></div>
+    </div>
+
+    <!-- Babylon.js -->
+    <script src="https://cdn.babylonjs.com/babylon.js"></script>
+
+    <!-- Hand Tracking Library -->
+    <script src="../src/hand-tracking.js"></script>
+
+    <script>
+        let canvas, engine, scene, xrHelper, camera;
+        let handTracker = null;
+
+        // Logging function
+        function log(message, type = 'info') {
+            const timestamp = new Date().toLocaleTimeString();
+            const logElement = document.getElementById('log');
+            const color = type === 'error' ? '#ff4444' : type === 'success' ? '#00ff88' : '#00ff00';
+            logElement.innerHTML += `<span style="color: ${color}">[${timestamp}] ${message}</span>\n`;
+            logElement.scrollTop = logElement.scrollHeight;
+            console.log(message);
+        }
+
+        function updateStatus(message, className) {
+            const statusEl = document.getElementById('status');
+            statusEl.textContent = message;
+            statusEl.className = className;
+        }
+
+        // Initialize Babylon.js scene
+        async function initScene() {
+            canvas = document.getElementById('renderCanvas');
+            engine = new BABYLON.Engine(canvas, true);
+
+            scene = new BABYLON.Scene(engine);
+            scene.clearColor = new BABYLON.Color4(0.1, 0.1, 0.1, 1);
+
+            // Camera
+            camera = new BABYLON.FreeCamera('camera', new BABYLON.Vector3(0, 1.6, -3), scene);
+            camera.setTarget(BABYLON.Vector3.Zero());
+            camera.attachControl(canvas, true);
+
+            // Light
+            const light = new BABYLON.HemisphericLight('light', new BABYLON.Vector3(0, 1, 0), scene);
+
+            // Ground
+            const ground = BABYLON.MeshBuilder.CreateGround('ground', { width: 10, height: 10 }, scene);
+            const groundMat = new BABYLON.StandardMaterial('groundMat', scene);
+            groundMat.diffuseColor = new BABYLON.Color3(0.2, 0.2, 0.3);
+            ground.material = groundMat;
+
+            // Simple box for reference
+            const box = BABYLON.MeshBuilder.CreateBox('box', { size: 0.3 }, scene);
+            box.position.y = 1;
+            const boxMat = new BABYLON.StandardMaterial('boxMat', scene);
+            boxMat.diffuseColor = new BABYLON.Color3(0, 1, 0.5);
+            box.material = boxMat;
+
+            // Render loop
+            engine.runRenderLoop(() => {
+                scene.render();
+            });
+
+            window.addEventListener('resize', () => {
+                engine.resize();
+            });
+
+            log('✓ Babylon.js scene initialized', 'success');
+            updateStatus('Scene ready - Connect WebSocket to continue', 'ready');
+        }
+
+        // Connect WebSocket
+        async function connectWebSocket() {
+            const wsUrl = document.getElementById('wsUrl').value;
+            const updateRate = parseInt(document.getElementById('updateRate').value);
+
+            log(`Connecting to WebSocket: ${wsUrl}`);
+            updateStatus('Connecting to WebSocket...', 'ready');
+
+            try {
+                // Create hand tracker instance
+                handTracker = new HandTrackingWebSocket({
+                    websocketUrl: wsUrl,
+                    updateRate: updateRate,
+                    handedness: 'right', // or 'both' for both hands
+                    debug: true,
+                    onConnect: () => {
+                        log('✓ WebSocket connected!', 'success');
+                        updateStatus('WebSocket connected - Enter VR to start tracking', 'connected');
+                        document.getElementById('enterVRBtn').disabled = false;
+                        document.getElementById('connectBtn').disabled = true;
+                    },
+                    onDisconnect: () => {
+                        log('✗ WebSocket disconnected', 'error');
+                        updateStatus('WebSocket disconnected', 'error');
+                        document.getElementById('enterVRBtn').disabled = true;
+                        document.getElementById('connectBtn').disabled = false;
+                    },
+                    onHandAdded: (handedness) => {
+                        log(`✋ ${handedness} hand detected and tracking started`, 'success');
+                    },
+                    onHandRemoved: (handedness) => {
+                        log(`❌ ${handedness} hand tracking stopped`, 'error');
+                    },
+                    onDataSent: (message) => {
+                        // Log occasionally (every second)
+                        if (Math.floor(message.timestamp / 1000) !== Math.floor((message.timestamp - updateRate) / 1000)) {
+                            log(`📤 Sent ${message.handedness} hand data: ${message.jointCount} joints`);
+                        }
+                    },
+                    onError: (error) => {
+                        log(`✗ Error: ${error}`, 'error');
+                    }
+                });
+
+                // Connect (but don't initialize hand tracking yet - need VR session first)
+                await handTracker.connectWebSocket();
+
+            } catch (error) {
+                log(`✗ Connection failed: ${error.message}`, 'error');
+                updateStatus('Connection failed', 'error');
+            }
+        }
+
+        // Enter VR and initialize hand tracking
+        async function enterVR() {
+            try {
+                log('Creating WebXR experience...');
+                updateStatus('Initializing VR...', 'ready');
+
+                // Create XR helper
+                xrHelper = await scene.createDefaultXRExperienceAsync({
+                    floorMeshes: [scene.getMeshByName('ground')]
+                });
+
+                log('✓ XR experience created');
+
+                // Enter VR
+                const sessionManager = xrHelper.baseExperience.sessionManager;
+                await sessionManager.initializeSessionAsync('immersive-vr', {
+                    requiredFeatures: ['hand-tracking', 'local-floor']
+                });
+
+                log('✓ Entered VR session with hand-tracking');
+                updateStatus('In VR - Tracking hands', 'connected');
+
+                // Initialize hand tracking with Babylon.js scene and XR helper
+                await handTracker.initialize(scene, xrHelper);
+
+                log('✓ Hand tracking initialized and transmitting', 'success');
+
+                // Monitor VR exit
+                xrHelper.baseExperience.onStateChangedObservable.add((state) => {
+                    if (state === BABYLON.WebXRState.EXITING_XR || state === BABYLON.WebXRState.NOT_IN_XR) {
+                        log('Exited VR mode');
+                        updateStatus('Exited VR - Re-enter to continue tracking', 'ready');
+                    }
+                });
+
+            } catch (error) {
+                log(`✗ VR initialization failed: ${error.message}`, 'error');
+                updateStatus('VR initialization failed', 'error');
+                console.error(error);
+            }
+        }
+
+        // Get tracking status
+        function getStatus() {
+            if (handTracker) {
+                const status = handTracker.getStatus();
+                log(`Status: ${JSON.stringify(status, null, 2)}`);
+            } else {
+                log('Hand tracker not initialized');
+            }
+        }
+
+        // Make functions available in console for debugging
+        window.getStatus = getStatus;
+        window.handTracker = () => handTracker;
+
+        // Initialize on load
+        window.addEventListener('DOMContentLoaded', () => {
+            log('Initializing application...');
+            initScene();
+            log('Instructions:');
+            log('1. Connect WebSocket');
+            log('2. Put on VR headset');
+            log('3. Click "Enter VR & Start Tracking"');
+            log('4. Show your hands to the camera');
+            log('Debug: Type getStatus() in console');
+        });
+    </script>
+</body>
+</html>
